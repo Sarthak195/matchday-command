@@ -15,6 +15,7 @@ import {
 } from "@/shared/models";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /** Opening stock on hand, so the model computes real shortfalls (gap). */
 const DEFAULT_STOCK: Record<SupplyItem, number> = {

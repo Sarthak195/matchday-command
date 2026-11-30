@@ -6,6 +6,7 @@ import { DEMO_VENUE } from "@/shared/constants";
 import type { StadiumEvent, TriageResult } from "@/shared/models";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface TriageRequest {
   title: string;

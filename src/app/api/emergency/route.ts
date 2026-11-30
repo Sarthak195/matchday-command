@@ -15,6 +15,7 @@ import {
 } from "@/shared/models";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * Major-incident mode: Gemini writes the evacuation plan AND the staff work
