@@ -56,9 +56,15 @@ export class GeminiTimeoutError extends Error {
 }
 
 /** Per-attempt cap: a hung model is abandoned and the next one in the chain is tried. */
-export const ATTEMPT_TIMEOUT_MS = 13_000;
+export const ATTEMPT_TIMEOUT_MS = 18_000;
 /** Overall budget for one request across all attempts (Vercel maxDuration is 60 s). */
 export const TOTAL_DEADLINE_MS = 45_000;
+
+/** Positive integer from env, else the default. Lets ops tune (or effectively disable) the caps. */
+function envMs(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
 /** Not worth starting another attempt with less than this left. */
 const MIN_ATTEMPT_MS = 2_000;
 
@@ -87,12 +93,17 @@ export function geminiErrorMessage(err: unknown): string {
  * once `deadlineMs` is spent so a request never hangs. `attempt` receives an
  * AbortSignal that fires on the per-attempt timeout (pass it to the SDK as
  * `config.abortSignal`); the race below guarantees we move on even if it is ignored.
+ * Defaults are 18 s per attempt and 45 s overall, overridable with env
+ * `GEMINI_ATTEMPT_MS` and `GEMINI_DEADLINE_MS` (these also apply off Vercel).
  */
 export async function withModelFallback<T>(
   attempt: (model: string, signal: AbortSignal) => Promise<T>,
   opts: { attemptMs?: number; deadlineMs?: number } = {},
 ): Promise<T> {
-  const { attemptMs = ATTEMPT_TIMEOUT_MS, deadlineMs = TOTAL_DEADLINE_MS } = opts;
+  const {
+    attemptMs = envMs("GEMINI_ATTEMPT_MS", ATTEMPT_TIMEOUT_MS),
+    deadlineMs = envMs("GEMINI_DEADLINE_MS", TOTAL_DEADLINE_MS),
+  } = opts;
   const deadline = Date.now() + deadlineMs;
   let lastErr: unknown = new Error("No Gemini model configured");
 
@@ -106,8 +117,8 @@ export async function withModelFallback<T>(
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => {
-          controller.abort();
           reject(new GeminiTimeoutError());
+          controller.abort();
         },
         Math.min(attemptMs, remaining),
       );

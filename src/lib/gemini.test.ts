@@ -127,7 +127,76 @@ describe("withModelFallback timeouts", () => {
     const assertion = expect(run).rejects.toBeInstanceOf(GeminiTimeoutError);
     await vi.advanceTimersByTimeAsync(5000);
     await assertion;
-    expect(calls.length).toBeLessThan(5); // never walked the whole chain
+    expect(calls).toEqual(["a", "b"]); // t=0 and t=1000; at t=2000 only 500 ms remain, so no third attempt
     expect(geminiErrorMessage(new GeminiTimeoutError())).toMatch(/too long/);
+  });
+
+  it("aborts the signal handed to the attempt when it times out", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("GEMINI_MODEL", "a");
+    vi.stubEnv("GEMINI_FALLBACK_MODELS", "");
+    let seen: AbortSignal | undefined;
+    const run = withModelFallback(
+      async (_model, signal) => {
+        seen = signal;
+        return hang();
+      },
+      { attemptMs: 1000, deadlineMs: 10_000 },
+    );
+    const assertion = expect(run).rejects.toBeInstanceOf(GeminiTimeoutError);
+    expect(seen?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+    expect(seen?.aborted).toBe(true);
+  });
+
+  it("does not advance to the next model on a non-retryable error", async () => {
+    vi.stubEnv("GEMINI_MODEL", "a");
+    vi.stubEnv("GEMINI_FALLBACK_MODELS", "b");
+    const calls: string[] = [];
+    await expect(
+      withModelFallback(async (model) => {
+        calls.push(model);
+        throw gErr(400);
+      }),
+    ).rejects.toThrow();
+    expect(calls).toEqual(["a"]);
+  });
+
+  it("generateJson times out with an injected hanging client and passes the signal", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("GEMINI_MODEL", "a");
+    vi.stubEnv("GEMINI_FALLBACK_MODELS", "b");
+    const signals: AbortSignal[] = [];
+    const client = {
+      models: {
+        generateContent: ({ config }: { config: { abortSignal: AbortSignal } }) => {
+          signals.push(config.abortSignal);
+          return hang();
+        },
+      },
+    } as unknown as GoogleGenAI;
+    const run = generateJson(opts, client, { attemptMs: 1000, deadlineMs: 2500 });
+    const assertion = expect(run).rejects.toBeInstanceOf(GeminiTimeoutError);
+    await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+    expect(signals).toHaveLength(2);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+  });
+
+  it("reads limits from GEMINI_ATTEMPT_MS and GEMINI_DEADLINE_MS", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("GEMINI_MODEL", "a");
+    vi.stubEnv("GEMINI_FALLBACK_MODELS", "b");
+    vi.stubEnv("GEMINI_ATTEMPT_MS", "500");
+    vi.stubEnv("GEMINI_DEADLINE_MS", "5000");
+    const calls: string[] = [];
+    const run = withModelFallback(async (model) => {
+      calls.push(model);
+      return model === "a" ? hang() : "ok";
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(run).resolves.toBe("ok");
+    expect(calls).toEqual(["a", "b"]);
   });
 });

@@ -65,6 +65,7 @@ Everything shares one vocabulary: the types in [`src/shared/models/`](src/shared
 | `GEMINI_API_KEY` | Triage, briefings, demand (Gemini) | Yes for AI features |
 | `GEMINI_MODEL` | Primary model id (default `gemini-3.5-flash`) | No |
 | `GEMINI_FALLBACK_MODELS` | Comma-separated models tried if the primary is overloaded (503/500/429) | No |
+| `GEMINI_ATTEMPT_MS` / `GEMINI_DEADLINE_MS` | Per-model and overall time caps in ms (defaults 18000 / 45000; keep the total under the route `maxDuration` of 60 s) | No |
 | `MAPS_API_KEY` | Google Maps live traffic; delivered to the client at runtime via `/api/config`. Without it, the map degrades to a schematic. | No |
 
 Everything degrades gracefully: with no keys at all, the feed, map (schematic), and dashboards still work — only the Gemini-backed panels surface an error.
