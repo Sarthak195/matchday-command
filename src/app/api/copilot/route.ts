@@ -1,11 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { Type, type FunctionDeclaration } from "@google/genai";
-import { geminiErrorMessage, getClient, getModel } from "@/lib/gemini";
+import { geminiErrorMessage, getClient, withModelFallback } from "@/lib/gemini";
 import { rateLimitResponse } from "@/lib/rate-limit";
 import { DEMO_VENUE } from "@/shared/constants";
 import { STAFF_ROLES } from "@/shared/models";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * Control-room copilot: chat over the live snapshot, with function calling so
@@ -108,17 +109,22 @@ export async function POST(req: NextRequest) {
 
   try {
     const ai = getClient();
-    const res = await ai.models.generateContent({
-      model: getModel(),
-      contents: history.map((m) => ({
-        role: m.role === "user" ? "user" : "model",
-        parts: [{ text: m.text }],
-      })),
-      config: {
-        systemInstruction: systemPrompt(body.snapshot),
-        tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-      },
-    });
+    const contents = history.map((m) => ({
+      role: m.role === "user" ? "user" : "model",
+      parts: [{ text: m.text }],
+    }));
+    const system = systemPrompt(body.snapshot);
+    const res = await withModelFallback((model, signal) =>
+      ai.models.generateContent({
+        model,
+        contents,
+        config: {
+          abortSignal: signal,
+          systemInstruction: system,
+          tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+        },
+      }),
+    );
     const toolCalls = (res.functionCalls ?? []).map((fc) => ({
       name: fc.name ?? "",
       args: (fc.args ?? {}) as Record<string, unknown>,

@@ -47,8 +47,26 @@ export function isRetryable(err: unknown): boolean {
   return code !== undefined && RETRYABLE_CODES.has(code);
 }
 
+/** Raised when a model attempt exceeds its time budget or the overall deadline runs out. */
+export class GeminiTimeoutError extends Error {
+  constructor() {
+    super("Gemini timed out");
+    this.name = "GeminiTimeoutError";
+  }
+}
+
+/** Per-attempt cap: a hung model is abandoned and the next one in the chain is tried. */
+export const ATTEMPT_TIMEOUT_MS = 13_000;
+/** Overall budget for one request across all attempts (Vercel maxDuration is 60 s). */
+export const TOTAL_DEADLINE_MS = 45_000;
+/** Not worth starting another attempt with less than this left. */
+const MIN_ATTEMPT_MS = 2_000;
+
 /** Turn SDK errors (often raw JSON blobs) into a line fit for the UI. */
 export function geminiErrorMessage(err: unknown): string {
+  if (err instanceof GeminiTimeoutError) {
+    return "Gemini is taking too long to respond, try again in a few seconds.";
+  }
   const raw = err instanceof Error ? err.message : String(err);
   try {
     const parsed = JSON.parse(raw) as { error?: { code?: number; message?: string } };
@@ -63,13 +81,59 @@ export function geminiErrorMessage(err: unknown): string {
 }
 
 /**
+ * Run `attempt` against each model in the chain until one succeeds. Moves on to
+ * the next model on an overload/transient error (503/500/429) or when an attempt
+ * exceeds `attemptMs`; other errors fail fast. Stops with a GeminiTimeoutError
+ * once `deadlineMs` is spent so a request never hangs. `attempt` receives an
+ * AbortSignal that fires on the per-attempt timeout (pass it to the SDK as
+ * `config.abortSignal`); the race below guarantees we move on even if it is ignored.
+ */
+export async function withModelFallback<T>(
+  attempt: (model: string, signal: AbortSignal) => Promise<T>,
+  opts: { attemptMs?: number; deadlineMs?: number } = {},
+): Promise<T> {
+  const { attemptMs = ATTEMPT_TIMEOUT_MS, deadlineMs = TOTAL_DEADLINE_MS } = opts;
+  const deadline = Date.now() + deadlineMs;
+  let lastErr: unknown = new Error("No Gemini model configured");
+
+  for (const model of modelChain()) {
+    const remaining = deadline - Date.now();
+    if (remaining < Math.min(MIN_ATTEMPT_MS, attemptMs)) {
+      throw new GeminiTimeoutError();
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => {
+          controller.abort();
+          reject(new GeminiTimeoutError());
+        },
+        Math.min(attemptMs, remaining),
+      );
+    });
+    try {
+      const pending = attempt(model, controller.signal);
+      pending.catch(() => {}); // a late rejection after the timeout won the race is not unhandled
+      return await Promise.race([pending, timeout]);
+    } catch (err) {
+      lastErr = err;
+      // Only move to the next model on an overload/transient/timeout error; otherwise fail fast.
+      if (err instanceof GeminiTimeoutError || isRetryable(err)) continue;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  // Every model was tried and each returned a retryable error.
+  throw lastErr;
+}
+
+/**
  * Ask Gemini for a JSON object matching `schema` (Gemini structured-output schema,
- * built with the `Type` enum from @google/genai). Every AI call in the app goes
- * through here so the model chain and the structured-output contract live in one
- * place. The primary model (GEMINI_MODEL) is tried first; on a transient/overload
- * error (503/500/429) it falls through to the fallback models rather than failing
- * the request. Non-retryable errors (bad key, invalid request) fail fast. The
- * `client` param is injectable for tests; production uses the shared client.
+ * built with the `Type` enum from @google/genai). The model chain, per-attempt
+ * timeout and structured-output contract live in one place (see withModelFallback).
+ * The `client` param is injectable for tests; production uses the shared client.
  */
 export async function generateJson<T>(
   opts: {
@@ -78,37 +142,27 @@ export async function generateJson<T>(
     schema: object;
   },
   client: GoogleGenAI = getClient(),
+  limits?: { attemptMs?: number; deadlineMs?: number },
 ): Promise<T> {
-  const models = modelChain();
-  let lastErr: unknown = new Error("No Gemini model configured");
-
-  for (const model of models) {
-    try {
-      const res = await client.models.generateContent({
-        model,
-        contents: opts.prompt,
-        config: {
-          systemInstruction: opts.system,
-          responseMimeType: "application/json",
-          responseSchema: opts.schema,
-        },
-      });
-      const text = res.text;
-      if (!text) {
-        throw new Error("Gemini returned an empty response");
-      }
-      try {
-        return JSON.parse(text) as T;
-      } catch {
-        throw new Error("Gemini returned malformed JSON");
-      }
-    } catch (err) {
-      lastErr = err;
-      // Only move to the next model on an overload/transient error; otherwise fail fast.
-      if (isRetryable(err)) continue;
-      throw err;
+  return withModelFallback(async (model, signal) => {
+    const res = await client.models.generateContent({
+      model,
+      contents: opts.prompt,
+      config: {
+        abortSignal: signal,
+        systemInstruction: opts.system,
+        responseMimeType: "application/json",
+        responseSchema: opts.schema,
+      },
+    });
+    const text = res.text;
+    if (!text) {
+      throw new Error("Gemini returned an empty response");
     }
-  }
-  // Every model was tried and each returned a retryable error.
-  throw lastErr;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error("Gemini returned malformed JSON");
+    }
+  }, limits);
 }

@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GoogleGenAI } from "@google/genai";
-import { generateJson, isRetryable, modelChain } from "./gemini";
+import {
+  GeminiTimeoutError,
+  geminiErrorMessage,
+  generateJson,
+  isRetryable,
+  modelChain,
+  withModelFallback,
+} from "./gemini";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -80,5 +87,47 @@ describe("generateJson fallback", () => {
     const { client, calls } = fakeClient({ a: { text: '{"n":1}' } });
     expect(await generateJson(opts, client)).toEqual({ n: 1 });
     expect(calls).toEqual(["a"]);
+  });
+});
+
+describe("withModelFallback timeouts", () => {
+  afterEach(() => vi.useRealTimers());
+
+  const hang = () => new Promise<never>(() => {});
+
+  it("abandons a hung model after the per-attempt timeout and tries the next", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("GEMINI_MODEL", "a");
+    vi.stubEnv("GEMINI_FALLBACK_MODELS", "b");
+    const calls: string[] = [];
+    const run = withModelFallback(
+      async (model) => {
+        calls.push(model);
+        return model === "a" ? hang() : "ok";
+      },
+      { attemptMs: 1000, deadlineMs: 10_000 },
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(run).resolves.toBe("ok");
+    expect(calls).toEqual(["a", "b"]);
+  });
+
+  it("gives up with a timeout error once the overall deadline is spent", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("GEMINI_MODEL", "a");
+    vi.stubEnv("GEMINI_FALLBACK_MODELS", "b,c,d,e");
+    const calls: string[] = [];
+    const run = withModelFallback(
+      async (model) => {
+        calls.push(model);
+        return hang();
+      },
+      { attemptMs: 1000, deadlineMs: 2500 },
+    );
+    const assertion = expect(run).rejects.toBeInstanceOf(GeminiTimeoutError);
+    await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+    expect(calls.length).toBeLessThan(5); // never walked the whole chain
+    expect(geminiErrorMessage(new GeminiTimeoutError())).toMatch(/too long/);
   });
 });
